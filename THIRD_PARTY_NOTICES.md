@@ -50,7 +50,8 @@ bundled DLL was produced from that exact tree.
 
 IceHub can download releases from these configured upstream repositories:
 
-- OpenSteamTool: <https://github.com/OpenSteam001/OpenSteamTool>
+- OpenSteamTool: <https://github.com/iceorange-dev/OpenSteamTool>, a fork of
+  <https://github.com/OpenSteam001/OpenSteamTool>
 - Steamless: <https://github.com/atom0s/Steamless>
 
 Their exact release versions and files vary at runtime. Their licences,

@@ -63,7 +63,8 @@ impl Tool {
 
     pub const fn repository(self) -> &'static str {
         match self {
-            Self::Ost => "OpenSteam001/OpenSteamTool",
+            // A maintained fork: upstream 1.4.8 stops current Steam clients from starting.
+            Self::Ost => "iceorange-dev/OpenSteamTool",
             Self::Steamless => "atom0s/Steamless",
         }
     }
