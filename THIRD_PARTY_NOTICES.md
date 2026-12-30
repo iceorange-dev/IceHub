@@ -36,10 +36,9 @@ limitation. Maintainers should still complete the following provenance work:
 4. build from reviewed source where practical and compare the output;
 5. update this file if the DLL changes, including its size and SHA-256.
 
-Every automated IceHub release verifies that the packaged payload is a PE file
-and publishes a checksum for the final `IceHub.exe`. Those checks prevent an
-accidental packaging omission or undetected artifact change; they do not resolve
-the DLL's historical provenance.
+The DLL is embedded at compile time, so a build without it fails, and every
+release publishes a checksum for the final `IceHub.exe`. Neither resolves the
+DLL's historical provenance.
 
 The candidate upstream source vendors Microsoft Detours-derived code. The
 Microsoft Detours 4.0.1 MIT licence is retained at
@@ -59,18 +58,11 @@ signatures/checksums, notices, and redistribution terms have **not** been
 verified by this inventory. Do not mirror or redistribute downloaded assets
 without reviewing the exact selected release.
 
-## Python dependencies
+## Rust dependencies
 
-Direct Python dependencies are listed in `requirements.txt`, build/test
-dependencies in `requirements-dev.txt`, and the reviewed release environment
-in `requirements-release.txt`. Package metadata installed by `pip` remains the
-authoritative input for a release-specific dependency inventory. A future
-release process should add an SBOM or `pip-licenses` report and retain all
-required licence texts.
-
-IceHub is distributed under GPL-3.0-only to align with the GPL release path of
-PyQt6 and PyQt6-Fluent-Widgets. Commercial distribution under different terms
-would require a separate dependency and legal review.
+Direct dependencies are listed in `Cargo.toml`; `Cargo.lock` pins the complete,
+exact set used for releases. `cargo tree` or `cargo metadata` produces a
+release-specific inventory.
 
 ## Product artwork
 

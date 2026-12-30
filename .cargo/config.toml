@@ -1,0 +1,3 @@
+# Release builds come from MSVC; link its runtime in so the exe needs no redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
