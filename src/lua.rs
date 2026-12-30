@@ -59,7 +59,8 @@ impl FromStr for Line {
         let arguments: Vec<_> = arguments.split(',').map(str::trim).collect();
         Ok(match (function.trim(), arguments.as_slice()) {
             ("addappid", [id]) => Self::App(id.parse()?),
-            ("addappid", [depot, "1", key]) => Self::Key(depot.parse()?, unquote(key)?.parse()?),
+            // OpenSteamTool ignores the middle argument: Ryuu writes 0, others write 1.
+            ("addappid", [depot, "0" | "1", key]) => Self::Key(depot.parse()?, unquote(key)?.parse()?),
             ("setManifestid", [depot, gid]) => Self::Manifest(depot.parse()?, unquote(gid)?.parse()?),
             _ => bail!("不允許的指令"),
         })
@@ -76,7 +77,7 @@ pub fn parse(source: &str, app: AppId) -> Result<Vec<Line>> {
     for (number, line) in (1..).zip(source.lines()) {
         let code = line.split("--").next().unwrap_or_default().trim();
         if !code.is_empty() {
-            lines.push(code.parse().map_err(|error| anyhow!("Lua 第 {number} 行無效：{error}"))?);
+            lines.push(code.parse().map_err(|error| anyhow!("Lua 第 {number} 行無效（{code:.40}）：{error}"))?);
         }
     }
     let registers_app = |line: &Line| matches!(line, Line::App(id) | Line::Key(id, _) if *id == app);
@@ -168,6 +169,14 @@ mod tests {
     }
 
     #[test]
+    fn ryuu_files_are_accepted() {
+        // Ryuu's exact layout, including the disabled manifest and the missing final newline.
+        let source = format!("addappid(400)\naddappid(401,0,\"{}\")\n-- setManifestid(401,\"9039\")", key());
+        let expected = [Line::App(APP), Line::Key(AppId(401), key().parse().unwrap())];
+        assert_eq!(parse(&source, APP).unwrap(), expected);
+    }
+
+    #[test]
     fn anything_else_is_rejected() {
         for line in [
             "os.execute('calc')",
@@ -176,6 +185,7 @@ mod tests {
             "addappid(-1)",
             "addappid(4294967296)",
             "addappid(401, 0, \"00\")",
+            "addappid(401, 2, \"abababababababababababababababababababababababababababababababab\")",
             "addappid(401, 1, \"abc\")",
             "setManifestid(401, 5)",
             "setManifestid(401, \"18446744073709551616\")",
