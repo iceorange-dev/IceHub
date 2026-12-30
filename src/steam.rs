@@ -104,6 +104,8 @@ pub fn search(query: &str) -> Result<Vec<Game>> {
     let request = net::get("https://store.steampowered.com/search/results/")
         .header("Cookie", AGE_COOKIES)
         .query("term", query)
+        // Steam matches titles only in this language and English.
+        .query("l", "tchinese")
         .query("category1", "998,994")
         .query("ndl", "1")
         .query("json", "1");
@@ -165,6 +167,13 @@ mod tests {
         let url = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/620/bd23/capsule_sm_120.jpg?t=1";
         assert_eq!(app_in_url(url), Some(AppId(620)));
         assert_eq!(app_in_url("https://shared.fastly.steamstatic.com/steam/bundles/7/x.jpg"), None);
+    }
+
+    #[test]
+    #[ignore = "uses the network; run with `cargo test -- --ignored`"]
+    fn games_are_found_by_their_chinese_title() {
+        let games = search("星光咖啡館與死神之蝶").unwrap();
+        assert!(games.iter().any(|game| game.id == AppId(1_829_980)));
     }
 
     #[test]
