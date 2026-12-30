@@ -37,7 +37,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $hash = (Get-FileHash target\release\IceHub.exe).Hash.ToLowerInvariant()
-          Set-Content SHA256SUMS.txt "$hash *IceHub.exe"
-          $notes = "Windows 10/11 x64. Verify IceHub.exe against SHA256SUMS.txt; it is not Authenticode-signed, so SmartScreen may warn."
+          Set-Content SHA256SUMS.txt "$hash *IceHub.exe`n" -NoNewline
+          $notes = "Windows 11 x64 with Windows App Runtime 2.6 or later. Verify IceHub.exe against SHA256SUMS.txt; it is not Authenticode-signed, so SmartScreen may warn."
           gh release create $env:GITHUB_REF_NAME target\release\IceHub.exe SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --title "IceHub $env:GITHUB_REF_NAME" --notes $notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

@@ -4,7 +4,7 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 Windows 桌面工具：管理 OpenSteamTool 與 Steam Lua 清單、執行 Steamless、部署 KRKRZ 補丁。
-以 Rust 撰寫，單一執行檔，不需安裝任何執行環境。
+以 Rust 與 WinUI 3 撰寫，單一執行檔。
 
 > 請只對你有權處理的軟體與帳號使用這些功能。IceHub 與 Valve、Steam、OpenSteamTool、Steamless
 > 及 KRKRZ 引擎作者沒有隸屬或背書關係。
@@ -20,9 +20,15 @@ Get-Content .\SHA256SUMS.txt
 
 執行檔沒有 Authenticode 簽章，SmartScreen 可能顯示警告。
 
+### 系統需求
+
+- Windows 11 x64
+- [Windows App Runtime](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads) 2.6 以上（x64）。
+  沒有安裝的話，IceHub 開啟時會詢問是否下載。
+
 ## 開發
 
-需要 Windows 10/11 x64 與 [Rust](https://rustup.rs) 1.99 以上：
+需要 Windows 11 x64 與 [Rust](https://rustup.rs) 1.99 以上：
 
 ```powershell
 cargo run                                      # 開發
@@ -41,11 +47,11 @@ cargo build --release                          # 產生 target\release\IceHub.ex
 
 | 路徑 | 內容 |
 | --- | --- |
-| `config\config.json` | Steam 路徑與清單來源 |
+| `config\config.json` | Steam 路徑、清單來源與側邊欄狀態 |
 | `config\credentials.json` | Ryuu Auth Key，由 Windows DPAPI 加密 |
 | `deployments\` | 每次部署的紀錄與被取代的原檔。**刪除後就無法還原原檔** |
 | `tools\steamless\` | 下載的 Steamless |
-| `cache\` | 可重新下載的快取 |
+| `cache\` | 可重新下載的快取，包含遊戲封面（保留 30 天） |
 
 可以直接從 1.x 升級：設定、Auth Key、Steamless，以及已部署的 DLL 紀錄都會沿用。
 

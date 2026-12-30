@@ -1,58 +1,82 @@
 //! Searching the store and adding games.
 
-use eframe::egui::{Align, Frame, Key, Label, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2};
+use std::rc::Rc;
 
-use super::{App, cover, primary, status_text};
+use windows_reactor::{
+    Border, Button, ButtonStyle, CornerRadius, Grid, GridLength, InfoBar, InfoBarSeverity, KeyEventInfo, KeyedView,
+    Orientation, ProgressRing, RoutedCallback, StackPanel, TextBox, Thickness, TooltipExt, VariableSizedWrapGrid,
+    VerticalAlignment, View, VirtualKey,
+};
+
+use super::{App, Message, Sender, parts, primary};
 use crate::{
     job::Job,
     load::Load,
-    steam::{self, AppId, Game},
+    steam::{AppId, Game},
 };
 
-const CARD_WIDTH: f32 = 280.0;
+const CARD_WIDTH: f64 = 280.0;
 /// Steam's header images are 460×215.
-const COVER: Vec2 = Vec2::new(CARD_WIDTH, CARD_WIDTH * 215.0 / 460.0);
+const COVER_HEIGHT: f64 = 131.0;
+const CARD_HEIGHT: f64 = COVER_HEIGHT + 82.0;
+const GAP: f64 = 12.0;
 
 impl App {
-    pub(super) fn home_page(&mut self, ui: &mut Ui) {
-        self.steam_summary(ui);
-        ui.horizontal(|ui| {
-            self.source_picker(ui);
-            let hint = "輸入遊戲名稱或 AppID，留空顯示熱門遊戲";
-            let input = ui
-                .add(TextEdit::singleline(&mut self.query).hint_text(hint).desired_width(ui.available_width() - 80.0));
-            let entered = input.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            if ui.button("搜尋").clicked() || entered {
-                self.search(ui);
-            }
+    pub(super) fn home_page(&self, send: &Sender) -> View {
+        let sender = send.clone();
+        // The text box keeps Enter to itself, so it has to be caught on the way in.
+        let enter = RoutedCallback::new(move |pressed: KeyEventInfo| {
+            pressed.key == VirtualKey::ENTER && sender.send(Message::Search)
         });
-        ui.separator();
-        match &self.catalog {
-            Load::Pending(_) => {
-                ui.spinner();
-            }
+        let hint = "輸入遊戲名稱或 AppID，留空顯示熱門遊戲";
+        let columns = [GridLength::STAR, GridLength::Auto, GridLength::Auto];
+        let results: View = match &self.catalog {
+            Load::Pending(_) => ProgressRing::new().is_active(true).width(40.0).height(40.0).margin(60.0).into(),
             Load::Failed(error) => {
-                ui.label(format!("載入失敗：{error}"));
+                let bar = InfoBar::new().is_open(true).is_closable(false).severity(InfoBarSeverity::Error);
+                bar.title("載入失敗").message(error).into()
             }
-            Load::Ready(games) if games.is_empty() => {
-                ui.label("找不到遊戲");
-            }
-            Load::Ready(_) => self.results(ui),
-        }
+            Load::Ready(games) if games.is_empty() => parts::caption("找不到遊戲").into(),
+            Load::Ready(games) => VariableSizedWrapGrid::new()
+                .orientation(Orientation::Horizontal)
+                .item_width(CARD_WIDTH + GAP)
+                .item_height(CARD_HEIGHT + GAP)
+                .keyed_children(games.iter().map(|game| self.game_card(game, send)))
+                .into(),
+        };
+        StackPanel::new()
+            .spacing(16.0)
+            .children((
+                self.steam_summary(send),
+                Grid::new().columns(columns).column_spacing(8.0).children((
+                    Border::new().on_preview_key_down(enter).content(
+                        TextBox::new()
+                            .text(&self.query)
+                            .placeholder_text(hint)
+                            .on_text_changed(send.callback(|text: Rc<str>| Message::Query(text.to_string()))),
+                    ),
+                    parts::source_picker(self.env.settings.source, send).grid_column(1),
+                    primary("搜尋").grid_column(2).on_click(send.message(Message::Search)),
+                )),
+                results,
+            ))
+            .into()
     }
 
-    fn results(&mut self, ui: &mut Ui) {
-        let Load::Ready(games) = &self.catalog else { return };
-        let mut added = None;
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for game in games.iter().filter(|game| card(ui, game, self.availability(game.id))) {
-                    added = Some(game.id);
-                }
-            });
-        });
-        if let Some(app) = added {
-            self.jobs.push(Job::AddGame(app));
+    fn steam_summary(&self, send: &Sender) -> Border {
+        let refresh =
+            Button::new().style(ButtonStyle::Subtle).content("重新檢測").on_click(send.message(Message::Refresh));
+        let [ost, _] = &self.tools;
+        match self.env.steam() {
+            Ok(steam) => {
+                let status =
+                    parts::line(vec![parts::caption("OpenSteamTool").into(), parts::status(&ost.status).into()]);
+                parts::row(parts::glyph("\u{E73E}"), &format!("Steam：{}", steam.display()), status, refresh)
+            }
+            Err(error) => {
+                let detail = parts::warning(&format!("{error:#}"));
+                parts::row(parts::glyph("\u{E7BA}"), "找不到 Steam", detail, refresh)
+            }
         }
     }
 
@@ -61,43 +85,24 @@ impl App {
         if self.jobs.contains(&Job::AddGame(app)) {
             return Err("入庫中…");
         }
-        let installed = self.library.iter().any(|entry| entry.app == app);
+        let installed = self.entries().iter().any(|entry| entry.app == app);
         if installed { Err("已入庫") } else { Ok("入庫") }
     }
 
-    fn steam_summary(&self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            match self.env.steam() {
-                Ok(steam) => ui.label(format!("Steam：{}", steam.display())),
-                Err(error) => ui.label(format!("{error:#}")),
-            };
-            let [ost, _] = &self.tools;
-            ui.label("OpenSteamTool：");
-            ui.label(status_text(&ost.status));
-        });
+    fn game_card(&self, game: &Game, send: &Sender) -> KeyedView {
+        let action = self.availability(game.id);
+        let add = primary(action.unwrap_or_else(|reason| reason))
+            .is_enabled(action.is_ok())
+            .on_click(send.message(Message::Push(vec![Job::AddGame(game.id)])));
+        let id = parts::caption(&format!("AppID {}", game.id)).vertical_alignment(VerticalAlignment::Center);
+        let info = StackPanel::new().margin(Thickness::xy(12.0, 8.0)).spacing(4.0).children((
+            parts::strong(&game.name).tooltip(&game.name),
+            Grid::new().columns([GridLength::STAR, GridLength::Auto]).children((id, add.grid_column(1))),
+        ));
+        let cover = parts::cover(&self.env.data, Some(game), CARD_WIDTH, COVER_HEIGHT);
+        let card =
+            parts::card(StackPanel::new().children((cover.corner_radius(CornerRadius::new(8.0, 8.0, 0.0, 0.0)), info)));
+        let gap = Thickness::new(0.0, 0.0, GAP, GAP);
+        KeyedView::new(game.id.to_string(), card.width(CARD_WIDTH).height(CARD_HEIGHT).margin(gap))
     }
-
-    fn search(&mut self, ui: &Ui) {
-        // Covers of the previous results would otherwise stay in memory forever.
-        ui.ctx().forget_all_images();
-        let query = self.query.trim().to_owned();
-        self.catalog = Load::start(move || if query.is_empty() { steam::featured() } else { steam::search(&query) });
-    }
-}
-
-/// Draws a game and returns whether its button was clicked.
-fn card(ui: &mut Ui, game: &Game, action: Result<&str, &str>) -> bool {
-    let contents = |ui: &mut Ui| {
-        cover(ui, Some(game), COVER);
-        ui.add(Label::new(RichText::new(&game.name).strong()).truncate());
-        let label = action.unwrap_or_else(|reason| reason);
-        let button = ui.horizontal(|ui| {
-            ui.weak(game.id.to_string());
-            primary(ui, action.is_ok(), label)
-        });
-        button.inner.clicked()
-    };
-    let frame = Frame::group(ui.style());
-    let size = COVER + Vec2::new(0.0, 64.0) + frame.total_margin().sum();
-    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| frame.show(ui, contents).inner).inner
 }

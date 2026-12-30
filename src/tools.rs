@@ -32,14 +32,14 @@ pub enum Tool {
     Steamless,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Release {
     #[serde(rename = "tag_name")]
     pub tag: String,
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Asset {
     name: String,
     browser_download_url: String,

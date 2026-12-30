@@ -39,6 +39,17 @@ pub enum Output {
     ReplaceOriginal,
 }
 
+impl Output {
+    pub const ALL: [Self; 2] = [Self::KeepBeside, Self::ReplaceOriginal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KeepBeside => "另存為 .unpacked.exe",
+            Self::ReplaceOriginal => "覆蓋原檔（先備份成 .bak）",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub exe: PathBuf,
@@ -124,8 +135,10 @@ fn free_backup_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
-    use crate::files;
+    use crate::{files, job::Event};
 
     #[test]
     fn replacing_never_reuses_a_backup_name() {
@@ -152,7 +165,8 @@ mod tests {
 
     #[test]
     fn output_is_forwarded_and_failure_reported() {
-        let (reporter, lines) = Reporter::new();
+        let (sender, lines) = mpsc::channel();
+        let reporter = Reporter::new(move |event| sender.send(event).unwrap());
         let shell = |script: &str| {
             let mut command = Command::new("cmd");
             command.args(["/c", script]);
@@ -160,14 +174,15 @@ mod tests {
         };
         run(shell("echo out& echo err 1>&2"), &reporter).unwrap();
         assert!(run(shell("exit 3"), &reporter).is_err());
-        let mut lines: Vec<_> = lines.try_iter().map(|line| line.trim().to_owned()).collect();
+        let text = |event| if let Event::Output(line) = event { line.trim().to_owned() } else { String::new() };
+        let mut lines: Vec<_> = lines.try_iter().map(text).collect();
         lines.sort();
         assert_eq!(lines, ["err", "out"]);
     }
 
     #[test]
     fn cancelling_kills_the_process() {
-        let (reporter, _lines) = Reporter::new();
+        let reporter = Reporter::new(drop);
         reporter.cancel();
         let mut command = Command::new("ping");
         command.args(["-n", "30", "127.0.0.1"]);

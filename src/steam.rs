@@ -1,4 +1,4 @@
-//! Steam store catalogue: search, featured games, names, and cover images.
+//! Steam store catalogue: search, featured games, names, and cover addresses.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -145,7 +145,8 @@ fn game(id: AppId, item: Option<Item>) -> Game {
         let path = assets.asset_url_format.replace("${FILENAME}", &assets.header?);
         Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/{path}"))
     });
-    Game { id, name: name.unwrap_or_else(|| format!("AppID {id}")), cover }
+    let name = name.filter(|name| !name.is_empty()).unwrap_or_else(|| format!("AppID {id}"));
+    Game { id, name, cover }
 }
 
 fn app_in_url(url: &str) -> Option<AppId> {
@@ -178,8 +179,8 @@ mod tests {
 
     #[test]
     fn a_delisted_game_is_still_installable() {
-        let unlisted = Item { id: AppId(7), name: None, assets: None };
-        for item in [None, Some(unlisted)] {
+        let unlisted = |name| Some(Item { id: AppId(7), name, assets: None });
+        for item in [None, unlisted(None), unlisted(Some(String::new()))] {
             let game = game(AppId(7), item);
             assert_eq!((game.name.as_str(), game.cover), ("AppID 7", None));
         }

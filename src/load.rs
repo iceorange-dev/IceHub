@@ -1,38 +1,57 @@
 //! A value being computed on a background thread.
 
-use std::{
-    mem,
-    thread::{self, JoinHandle},
-};
+use std::panic::{self, AssertUnwindSafe};
 
 use anyhow::{Result, anyhow};
+use windows_reactor::{Component, ComponentContext, ComponentTask};
 
-/// Replacing a pending load drops its handle, so a stale result has nowhere to arrive.
 pub enum Load<T> {
-    Pending(JoinHandle<Result<T>>),
+    Pending(#[expect(dead_code, reason = "held so that replacing the load cancels it")] Task),
     Ready(T),
     Failed(String),
 }
 
-impl<T: Send + 'static> Load<T> {
-    pub fn start(work: impl FnOnce() -> Result<T> + Send + 'static) -> Self {
-        Self::Pending(thread::spawn(work))
-    }
+/// Dropping it cancels the task, so a stale result has nowhere to arrive.
+pub struct Task(ComponentTask);
 
-    /// Collects the result if it has arrived. Returns whether it is still pending.
-    pub fn poll(&mut self) -> bool {
-        *self = match mem::replace(self, Self::Failed(String::new())) {
-            Self::Pending(thread) if thread.is_finished() => match join(thread) {
-                Ok(value) => Self::Ready(value),
-                Err(error) => Self::Failed(format!("{error:#}")),
-            },
-            unchanged @ (Self::Pending(_) | Self::Ready(_) | Self::Failed(_)) => unchanged,
-        };
-        matches!(self, Self::Pending(_))
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
-/// Joins a worker, turning a panic into an ordinary error.
-pub fn join<T>(thread: JoinHandle<Result<T>>) -> Result<T> {
-    thread.join().unwrap_or_else(|_| Err(anyhow!("背景工作異常終止，詳見 logs\\panic.log")))
+impl<T: Send + 'static> Load<T> {
+    /// Runs `work` and hands its result to the component as the message `arrived` makes of it.
+    pub fn start<C: Component<Message: Send>>(
+        context: &ComponentContext<C>,
+        arrived: impl FnOnce(Result<T, String>) -> C::Message + Send + 'static,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Self {
+        Self::Pending(Task(context.spawn_background(move |_| arrived(settle(work)))))
+    }
+}
+
+impl<T> From<Result<T, String>> for Load<T> {
+    fn from(result: Result<T, String>) -> Self {
+        result.map_or_else(Self::Failed, Self::Ready)
+    }
+}
+
+/// Runs work that has nobody to unwind to, turning errors and panics into text for the user.
+pub fn settle<T>(work: impl FnOnce() -> Result<T>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(anyhow!("背景工作異常終止，詳見 logs\\panic.log")))
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_ordinary_failure() {
+        assert_eq!(settle(|| Ok(1)), Ok(1));
+        assert_eq!(settle(|| Err::<(), _>(anyhow!("inner").context("outer"))), Err("outer: inner".into()));
+        assert!(settle::<()>(|| panic!("boom")).is_err());
+    }
 }

@@ -4,6 +4,7 @@
 //! other module is plain functions over [`env::Env`]. See `ARCHITECTURE.md`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod covers;
 mod deploy;
 mod env;
 mod files;
@@ -20,8 +21,8 @@ mod unpack;
 
 use std::{fs, fs::File, panic};
 
-use anyhow::{Context, Result, anyhow};
-use eframe::{NativeOptions, egui::ViewportBuilder, icon_data::from_png_bytes};
+use anyhow::{Context, Result};
+use windows_reactor::App;
 
 fn main() {
     if let Err(error) = run() {
@@ -39,12 +40,5 @@ fn run() -> Result<()> {
     let panic_log = data.join("logs").join("panic.log");
     panic::set_hook(Box::new(move |panic| drop(files::write(&panic_log, panic.to_string().as_bytes()))));
 
-    let viewport = ViewportBuilder::default()
-        .with_inner_size([1100.0, 720.0])
-        .with_min_inner_size([760.0, 480.0])
-        .with_icon(from_png_bytes(include_bytes!("../assets/icon.png"))?);
-    let options = NativeOptions { viewport, ..NativeOptions::default() };
-    let title = concat!("IceHub v", env!("CARGO_PKG_VERSION"));
-    eframe::run_native(title, options, Box::new(|context| Ok(Box::new(ui::App::new(&context.egui_ctx, data)))))
-        .map_err(|error| anyhow!("無法開啟視窗：{error}"))
+    App::run_component::<ui::App>(data).context("無法開啟視窗；IceHub 需要 Windows App Runtime 2.6 以上（x64）")
 }

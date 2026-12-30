@@ -1,62 +1,46 @@
 //! Installing and removing `OpenSteamTool` and Steamless.
 
-use eframe::egui::{Button, Frame, Ui};
+use windows_reactor::{Button, ButtonStyle, StackPanel, View};
 
-use super::{App, Confirm, ToolState, primary, status_text};
+use super::{App, Message, Sender, ToolState, parts, primary};
 use crate::{deploy::Status, job::Job, load::Load, tools::Tool};
 
 impl App {
-    pub(super) fn tools_page(&mut self, ui: &mut Ui) {
-        ui.heading("工具");
-        let mut requested = None;
-        for state in &mut self.tools {
-            let busy =
-                [Job::InstallTool(state.tool), Job::RemoveTool(state.tool)].iter().any(|job| self.jobs.contains(job));
-            requested = card(ui, state, busy).or(requested);
-        }
-        match requested {
-            Some(Job::RemoveTool(tool)) => self.confirm = Some(removal(tool)),
-            Some(job) => self.jobs.push(job),
-            None => {}
-        }
+    pub(super) fn tools_page(&self, send: &Sender) -> View {
+        let [ost, steamless] = self.tools.each_ref().map(|state| self.tool_card(state, send));
+        StackPanel::new().spacing(8.0).children((parts::heading("工具").margin(parts::BELOW), ost, steamless)).into()
     }
-}
 
-fn removal(tool: Tool) -> Confirm {
-    let question = match tool {
-        Tool::Ost => "移除 OpenSteamTool，並還原安裝前的 DLL？\n已入庫的遊戲會保留，可到「已入庫」頁刪除。",
-        Tool::Steamless => "移除 Steamless？",
-    };
-    Confirm { question: question.into(), jobs: vec![Job::RemoveTool(tool)] }
-}
-
-fn card(ui: &mut Ui, state: &mut ToolState, busy: bool) -> Option<Job> {
-    let mut requested = None;
-    let tool = state.tool;
-    Frame::group(ui.style()).inner_margin(14).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.strong(tool.name());
-            ui.label(status_text(&state.status));
-            ui.hyperlink_to("GitHub", format!("https://github.com/{}", tool.repository()));
-        });
-        match &state.latest {
-            Load::Pending(_) => ui.weak("正在檢查最新版本…"),
-            Load::Ready(release) => ui.label(format!("最新版本 {}", release.tag)),
-            Load::Failed(error) => ui.label(format!("檢查更新失敗：{error}")),
+    fn tool_card(&self, state: &ToolState, send: &Sender) -> View {
+        let tool = state.tool;
+        let [install, remove] = [Job::InstallTool(tool), Job::RemoveTool(tool)];
+        let idle = !self.jobs.contains(&install) && !self.jobs.contains(&remove);
+        let removable = matches!(state.status, Ok(Status::Installed(_) | Status::Modified(_)));
+        let (glyph, consequence) = match tool {
+            Tool::Ost => ("\u{E7FC}", "移除並還原安裝前的 DLL（已入庫的遊戲會保留）"),
+            Tool::Steamless => ("\u{E74C}", "移除 Steamless"),
         };
-        ui.horizontal(|ui| {
-            if primary(ui, !busy, "安裝 / 更新").clicked() {
-                requested = Some(Job::InstallTool(tool));
-            }
-            let removable = matches!(state.status, Ok(Status::Installed(_) | Status::Modified(_)));
-            if ui.add_enabled(removable && !busy, Button::new("移除")).clicked() {
-                requested = Some(Job::RemoveTool(tool));
-            }
-            if ui.button("檢查更新").clicked() {
-                state.latest = Load::start(move || tool.latest());
-            }
-        });
-    });
-    requested
+        let latest = match &state.latest {
+            Load::Pending(_) => parts::caption("正在檢查最新版本…"),
+            Load::Ready(release) => parts::caption(&format!("最新版本 {}", release.tag)),
+            Load::Failed(error) => parts::warning(&format!("檢查更新失敗：{error}")),
+        };
+        let controls = parts::line(vec![
+            parts::link("GitHub", &format!("https://github.com/{}", tool.repository())),
+            Button::new()
+                .style(ButtonStyle::Subtle)
+                .content("檢查更新")
+                .on_click(send.message(Message::CheckRelease(tool)))
+                .into(),
+            parts::confirmed(
+                Button::new().content("移除").is_enabled(removable && idle),
+                consequence,
+                send,
+                Message::Push(vec![remove]),
+            ),
+            primary("安裝 / 更新").is_enabled(idle).on_click(send.message(Message::Push(vec![install]))).into(),
+        ]);
+        let detail = StackPanel::new().children((parts::status(&state.status), latest));
+        parts::row(parts::glyph(glyph), tool.name(), detail, controls).into()
+    }
 }

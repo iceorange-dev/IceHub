@@ -1,58 +1,112 @@
-//! The window. State lives in [`App`]; each page is one `impl App` block in its own file.
+//! The window. [`App`] is the state, [`Message`] is every way it can change, and each page is a
+//! function from state to view in its own file.
 
+mod cover;
 mod games;
 mod home;
 mod library;
+mod log;
+mod parts;
 mod settings;
 mod tools;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, rc::Rc};
 
 use anyhow::Result;
-use eframe::{
-    Frame, egui,
-    egui::{
-        Button, Color32, Context, FontData, FontFamily, Id, Image, Modal, Panel, Response, RichText, ScrollArea, Sense,
-        Ui, Vec2,
-    },
-    epaint::text::{FontInsert, FontPriority, InsertFontFamily},
+use windows_pickers::{FolderPicker, OpenFilePicker};
+use windows_reactor::{
+    Border, Button, ButtonStyle, Component, ComponentContext, DragDropAction, DragDropOperation, DragDropPolicy,
+    DroppedData, EncodedImage, Grid, GridLength, Icon, InfoBar, InfoBarSeverity, KeyedView, LocalSender,
+    NavigationView, NavigationViewBackButtonVisible, NavigationViewItem, NavigationViewPaneDisplayMode, ProgressRing,
+    ScrollViewer, SystemBackdrop, Thickness, TitleBar, View, ViewContext, WindowConstraints, WindowVisuals, keyed,
 };
 
 use crate::{
+    covers,
     deploy::Status,
     env::{Env, Settings},
-    job::{Job, Jobs, Line},
+    files,
+    job::{Event, Job, Jobs, Line},
     krkrz::Target,
     load::Load,
     lua::{Entry, Library},
-    net,
     sources::Source,
     steam::{self, AppId, Game},
     tools::{Release, Tool},
     unpack::{FLAGS, Output},
 };
 
-const ACCENT: Color32 = Color32::from_rgb(0xff, 0x8c, 0x00);
-const GREEN: Color32 = Color32::from_rgb(0x3f, 0xa3, 0x4d);
-const RED: Color32 = Color32::from_rgb(0xd9, 0x4b, 0x4b);
+const TITLE: &str = concat!("IceHub v", env!("CARGO_PKG_VERSION"));
+const ICON: &[u8] = include_bytes!("../../assets/icon.ico");
+
+type Sender = LocalSender<Message>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Page {
+pub enum Page {
     Home,
     Library,
     Tools,
     Games,
+    Log,
     Settings,
 }
 
 impl Page {
-    const ALL: [(Self, &'static str); 5] = [
-        (Self::Home, "首頁"),
-        (Self::Library, "已入庫"),
-        (Self::Tools, "工具"),
-        (Self::Games, "脫殼與補丁"),
-        (Self::Settings, "設定"),
-    ];
+    const MENU: [Self; 4] = [Self::Home, Self::Library, Self::Tools, Self::Games];
+    const FOOTER: [Self; 2] = [Self::Log, Self::Settings];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "首頁",
+            Self::Library => "已入庫",
+            Self::Tools => "工具",
+            Self::Games => "脫殼與補丁",
+            Self::Log => "作業紀錄",
+            Self::Settings => "設定",
+        }
+    }
+
+    /// A character of Windows' Segoe Fluent Icons font.
+    const fn glyph(self) -> &'static str {
+        match self {
+            Self::Home => "\u{E80F}",
+            Self::Library => "\u{E7FC}",
+            Self::Tools => "\u{E90F}",
+            Self::Games => "\u{E74C}",
+            Self::Log => "\u{E81C}",
+            Self::Settings => "\u{E713}",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum Message {
+    Open(Page),
+    ToggleSidebar,
+    Refresh,
+    Query(String),
+    Search,
+    Catalog(Result<Vec<Game>, String>),
+    Names(Result<HashMap<AppId, Game>, String>),
+    CheckRelease(Tool),
+    Latest(Tool, Result<Release, String>),
+    Push(Vec<Job>),
+    Cancel,
+    Job(Event),
+    Dismiss,
+    PickTargets,
+    AddTargets(Vec<PathBuf>),
+    RemoveTarget(PathBuf),
+    Reveal(PathBuf),
+    /// A Steamless switch, by its argument.
+    Flag(&'static str, bool),
+    Output(Output),
+    Source(Source),
+    PickSteam,
+    SteamDir(String),
+    RyuuKey(String),
+    Save,
+    Failed(String),
 }
 
 struct ToolState {
@@ -61,20 +115,21 @@ struct ToolState {
     latest: Load<Release>,
 }
 
-/// Destructive jobs waiting for the user to agree.
-struct Confirm {
-    question: String,
-    jobs: Vec<Job>,
+impl ToolState {
+    fn new(tool: Tool, context: &ComponentContext<App>) -> Self {
+        Self { tool, status: Ok(Status::Absent), latest: latest(tool, context) }
+    }
 }
 
 pub struct App {
+    /// Windows only takes a window's icon from a file.
+    icon: Option<Rc<str>>,
     env: Env,
     page: Page,
     jobs: Jobs,
-    confirm: Option<Confirm>,
     query: String,
     catalog: Load<Vec<Game>>,
-    library: Vec<Entry>,
+    library: Result<Vec<Entry>>,
     names: Load<HashMap<AppId, Game>>,
     tools: [ToolState; 2],
     targets: Vec<Target>,
@@ -82,59 +137,116 @@ pub struct App {
     output: Output,
 }
 
-impl App {
-    pub fn new(context: &Context, data: PathBuf) -> Self {
-        egui_extras::install_image_loaders(context);
-        context.add_bytes_loader(Arc::new(net::Images::default()));
-        prefer_traditional_chinese_glyphs(context);
-        context.all_styles_mut(|style| {
-            style.spacing.item_spacing = Vec2::splat(8.0);
-            style.spacing.button_padding = Vec2::new(12.0, 6.0);
-            style.visuals.selection.bg_fill = ACCENT;
-            style.visuals.selection.stroke.color = Color32::BLACK;
-            style.visuals.hyperlink_color = ACCENT;
-        });
+impl Component for App {
+    /// The data directory.
+    type Input = PathBuf;
+    type Message = Message;
 
-        let mut env = Env { data, settings: Settings::default() };
+    fn create(data: &PathBuf, context: &ComponentContext<Self>) -> Self {
+        let mut env = Env { data: data.clone(), settings: Settings::default() };
         let mut jobs = Jobs::default();
         if let Err(error) = env.load() {
-            jobs.log.push(Line::Failed(format!("讀取設定：{error:#}")));
+            jobs.note(Line::Failed(format!("讀取設定：{error:#}")));
         }
-        let tools = Tool::ALL.map(|tool| ToolState {
-            tool,
-            status: Ok(Status::Absent),
-            latest: Load::start(move || tool.latest()),
-        });
+        if let Err(error) = covers::prune(data) {
+            jobs.note(Line::Failed(format!("清理封面快取：{error:#}")));
+        }
+        let icon = data.join("icon.ico");
         let mut app = Self {
+            icon: files::write(&icon, ICON).ok().map(|()| icon.display().to_string().into()),
             env,
             page: Page::Home,
             jobs,
-            confirm: None,
             query: String::new(),
-            catalog: Load::start(steam::featured),
-            library: Vec::new(),
+            catalog: Load::start(context, Message::Catalog, steam::featured),
+            library: Ok(Vec::new()),
             names: Load::Ready(HashMap::new()),
-            tools,
+            tools: Tool::ALL.map(|tool| ToolState::new(tool, context)),
             targets: Vec::new(),
             flags: FLAGS.map(|flag| flag.1),
             output: Output::KeepBeside,
         };
-        app.refresh();
+        app.refresh(context);
         app
     }
 
-    /// Re-reads everything on disk that a job or a settings change may have altered.
-    fn refresh(&mut self) {
-        let library = self.env.steam().and_then(|steam| Library::new(&steam).list(&self.env.data));
-        self.library = library.unwrap_or_else(|error| {
-            self.jobs.log.push(Line::Failed(format!("讀取已入庫遊戲：{error:#}")));
-            Vec::new()
+    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        match message {
+            Message::Open(page) => self.page = page,
+            Message::ToggleSidebar => self.toggle_sidebar(),
+            Message::Refresh => self.refresh(context),
+            Message::Query(query) => self.query = query,
+            Message::Search => self.search(context),
+            Message::Catalog(games) => self.catalog = games.into(),
+            Message::Names(names) => self.names = names.into(),
+            Message::CheckRelease(tool) => self.set_latest(tool, latest(tool, context)),
+            Message::Latest(tool, release) => self.set_latest(tool, release.into()),
+            Message::Push(jobs) => jobs.into_iter().for_each(|job| self.jobs.push(job)),
+            Message::Cancel => self.jobs.cancel(),
+            Message::Job(event) => self.receive(event, context),
+            Message::Dismiss => self.jobs.dismiss(),
+            Message::PickTargets => self.pick_targets(context),
+            Message::AddTargets(paths) => self.add_targets(paths),
+            Message::RemoveTarget(exe) => self.targets.retain(|target| target.exe != exe),
+            Message::Reveal(exe) => self.reveal(&exe),
+            Message::Flag(argument, enabled) => {
+                let flags = FLAGS.iter().zip(&mut self.flags);
+                flags.filter(|(flag, _)| flag.0 == argument).for_each(|(_, flag)| *flag = enabled);
+            }
+            Message::Output(output) => self.output = output,
+            Message::Source(source) => self.set_source(source, context),
+            Message::PickSteam => self.pick_steam(context),
+            Message::SteamDir(directory) => self.env.settings.steam_dir = directory,
+            Message::RyuuKey(key) => self.env.settings.ryuu_key = key,
+            Message::Save => self.save_settings(context),
+            Message::Failed(error) => self.jobs.note(Line::Failed(error)),
+        }
+        let events = context.completion();
+        self.jobs.advance(&self.env, move |event| {
+            // Delivery fails only once the window is gone, and then nobody is reading.
+            let _delivered = events.clone().complete(Message::Job(event));
         });
-        let ids: Vec<_> = self.library.iter().map(|entry| entry.app).collect();
+    }
+
+    fn view(&self, _: &PathBuf, context: &mut ViewContext<Self>) -> View {
+        context.window_title(TITLE);
+        let constraints =
+            WindowConstraints { min_width: Some(860.0), min_height: Some(520.0), ..WindowConstraints::default() };
+        let visuals =
+            WindowVisuals::new().backdrop(SystemBackdrop::Mica).client_size(1180.0, 760.0).constraints(constraints);
+        context.window_visuals(match &self.icon {
+            Some(icon) => visuals.icon(Rc::clone(icon)),
+            None => visuals,
+        });
+        let send = context.sender();
+        let link = DragDropAction::new(DragDropOperation::Link).caption("加入脫殼與補丁");
+        let title_bar = TitleBar::new()
+            .title(TITLE)
+            .icon(Icon::image_data(EncodedImage::from_static(ICON)))
+            .is_pane_toggle_button_visible(true)
+            .on_pane_toggle_requested(send.message(Message::ToggleSidebar));
+        Border::new()
+            .drop_policy(DragDropPolicy::new().storage_items(link))
+            .on_drop(send.callback(dropped))
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .children((title_bar, self.navigation(&send).grid_row(1))),
+            )
+            .into()
+    }
+}
+
+impl App {
+    /// Re-reads everything on disk that a job or a settings change may have altered.
+    fn refresh(&mut self, context: &ComponentContext<Self>) {
+        self.library = self.env.steam().and_then(|steam| Library::new(&steam).list(&self.env.data));
+        let ids: Vec<_> = self.entries().iter().map(|entry| entry.app).collect();
         let known = matches!(&self.names, Load::Ready(names) if ids.iter().all(|id| names.contains_key(id)));
         if !known {
-            self.names =
-                Load::start(move || Ok(steam::describe(&ids)?.into_iter().map(|game| (game.id, game)).collect()));
+            self.names = Load::start(context, Message::Names, move || {
+                Ok(steam::describe(&ids)?.into_iter().map(|game| (game.id, game)).collect())
+            });
         }
         for state in &mut self.tools {
             state.status = state.tool.status(&self.env);
@@ -144,147 +256,156 @@ impl App {
         }
     }
 
-    fn save_settings(&mut self) {
-        self.jobs.log.push(match self.env.save() {
-            Ok(()) => Line::Done("設定已儲存".into()),
-            Err(error) => Line::Failed(format!("儲存設定：{error:#}")),
-        });
-        self.refresh();
+    fn entries(&self) -> &[Entry] {
+        self.library.as_deref().unwrap_or_default()
     }
 
-    /// Collects finished background work. Returns whether any is still running.
-    fn poll(&mut self) -> bool {
-        if self.jobs.poll(&self.env) {
-            self.refresh();
+    fn receive(&mut self, event: Event, context: &ComponentContext<Self>) {
+        let finished = matches!(event, Event::Finished(_));
+        self.jobs.receive(event);
+        if finished {
+            self.refresh(context);
         }
-        let loading = [self.catalog.poll(), self.names.poll()].contains(&true);
-        let checking = self.tools.each_mut().map(|state| state.latest.poll()).contains(&true);
-        loading || checking || !self.jobs.is_idle()
     }
 
-    fn navigation(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
-        ui.vertical_centered_justified(|ui| {
-            ui.heading("IceHub");
-            ui.add_space(12.0);
-            for (page, label) in Page::ALL {
-                ui.selectable_value(&mut self.page, page, label);
-            }
+    fn search(&mut self, context: &ComponentContext<Self>) {
+        let query = self.query.trim().to_owned();
+        self.catalog = Load::start(context, Message::Catalog, move || {
+            if query.is_empty() { steam::featured() } else { steam::search(&query) }
         });
     }
 
-    /// The running job and the output of every job so far.
-    fn activity(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| match self.jobs.progress() {
-            Some((title, waiting)) => {
-                ui.spinner();
-                ui.strong(title);
-                ui.weak(format!("另有 {waiting} 項等待"));
-                if ui.button("取消").clicked() {
-                    self.jobs.cancel();
-                }
-            }
-            None => {
-                ui.weak("沒有進行中的作業");
-            }
-        });
-        ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
-            for line in &self.jobs.log {
-                match line {
-                    Line::Output(text) => ui.monospace(text),
-                    Line::Done(text) => ui.colored_label(GREEN, text),
-                    Line::Failed(text) => ui.colored_label(RED, text),
-                };
-            }
-        });
+    fn set_latest(&mut self, tool: Tool, latest: Load<Release>) {
+        if let Some(state) = self.tools.iter_mut().find(|state| state.tool == tool) {
+            state.latest = latest;
+        }
     }
 
-    fn confirmation(&mut self, context: &Context) {
-        let Some(confirm) = self.confirm.take() else { return };
-        let mut answer = None;
-        let modal = Modal::new(Id::unique("confirm")).show(context, |ui| {
-            ui.set_max_width(420.0);
-            ui.label(&confirm.question);
-            ui.horizontal(|ui| {
-                answer = ui.button("確定").clicked().then_some(true);
-                answer = ui.button("取消").clicked().then_some(false).or(answer);
-            });
-        });
-        match answer {
-            Some(true) => confirm.jobs.into_iter().for_each(|job| self.jobs.push(job)),
-            None if !modal.should_close() => self.confirm = Some(confirm),
-            Some(false) | None => {}
+    /// Shrinks the sidebar to its icons or back; the choice is remembered.
+    fn toggle_sidebar(&mut self) {
+        self.env.settings.sidebar_collapsed = !self.env.settings.sidebar_collapsed;
+        if let Err(error) = self.env.save() {
+            self.jobs.note(Line::Failed(format!("儲存設定：{error:#}")));
         }
     }
 
     /// Switches where games are installed from; the choice is remembered.
-    fn source_picker(&mut self, ui: &mut Ui) {
-        let before = self.env.settings.source;
-        egui::ComboBox::from_id_salt("source").selected_text(before.label()).width(190.0).show_ui(ui, |ui| {
-            for source in Source::ALL {
-                ui.selectable_value(&mut self.env.settings.source, source, source.label());
+    fn set_source(&mut self, source: Source, context: &ComponentContext<Self>) {
+        if self.env.settings.source != source {
+            self.env.settings.source = source;
+            self.save_settings(context);
+        }
+    }
+
+    fn save_settings(&mut self, context: &ComponentContext<Self>) {
+        self.jobs.note(match self.env.save() {
+            Ok(()) => Line::Done("設定已儲存".into()),
+            Err(error) => Line::Failed(format!("儲存設定：{error:#}")),
+        });
+        self.refresh(context);
+    }
+
+    fn pick_targets(&mut self, context: &ComponentContext<Self>) {
+        let picker = OpenFilePicker::new().filter_extensions("遊戲執行檔", ["exe"]);
+        let shown = picker.request_multiple(context, |picked| match picked {
+            Ok(paths) => Message::AddTargets(paths),
+            Err(error) => Message::Failed(format!("選擇檔案：{error}")),
+        });
+        self.expect_dialog(shown);
+    }
+
+    fn pick_steam(&mut self, context: &ComponentContext<Self>) {
+        let current = self.env.settings.steam_dir.clone();
+        let shown = FolderPicker::new().request(context, |picked| match picked {
+            Ok(directory) => Message::SteamDir(directory.map_or(current, |path| path.display().to_string())),
+            Err(error) => Message::Failed(format!("選擇資料夾：{error}")),
+        });
+        self.expect_dialog(shown);
+    }
+
+    fn expect_dialog(&mut self, shown: bool) {
+        if !shown {
+            self.jobs.note(Line::Failed("另一個對話框還開著".into()));
+        }
+    }
+
+    fn navigation(&self, send: &Sender) -> NavigationView {
+        let current = self.page;
+        let item = |page: Page| {
+            let item = NavigationViewItem::new().tag(page.label()).content(page.label());
+            KeyedView::new(page.label(), item.icon(Icon::font(page.glyph())).is_selected(page == current))
+        };
+        let selected = move |tag: Option<Rc<str>>| {
+            let mut pages = Page::MENU.into_iter().chain(Page::FOOTER);
+            Message::Open(pages.find(|page| Some(page.label()) == tag.as_deref()).unwrap_or(current))
+        };
+        let page = match current {
+            Page::Home => self.home_page(send),
+            Page::Library => self.library_page(send),
+            Page::Tools => self.tools_page(send),
+            Page::Games => self.games_page(send),
+            Page::Log => self.log_page(),
+            Page::Settings => self.settings_page(send),
+        };
+        let page = ScrollViewer::new().content(Border::new().padding(Thickness::xy(36.0, 24.0)).content(page));
+        NavigationView::new()
+            .pane_display_mode(NavigationViewPaneDisplayMode::Left)
+            .open_pane_length(200.0)
+            .is_pane_open(!self.env.settings.sidebar_collapsed)
+            .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+            .is_pane_toggle_button_visible(false)
+            .is_settings_visible(false)
+            .always_show_header(false)
+            .keyed_menu_items(Page::MENU.map(item))
+            .keyed_footer_menu_items(Page::FOOTER.map(item))
+            .on_selected_tag_changed(send.callback(selected))
+            .content(Grid::new().rows([GridLength::STAR, GridLength::Auto]).children((
+                // Keyed, so that every page starts scrolled to its top.
+                Grid::new().keyed_children([keyed(current.label(), page)]),
+                Border::new().grid_row(1).padding(Thickness::xy(36.0, 0.0)).content(self.activity(send)),
+            )))
+    }
+
+    /// The running job, or else what came of the last ones.
+    fn activity(&self, send: &Sender) -> View {
+        let margin = Thickness::new(0.0, 12.0, 0.0, 16.0);
+        if let Some((title, waiting)) = self.jobs.progress() {
+            let cancel = Button::new().content("取消").on_click(send.message(Message::Cancel));
+            let ring = ProgressRing::new().is_active(true).width(20.0).height(20.0);
+            return parts::row(ring, &title, parts::caption(&format!("另有 {waiting} 項等待")), cancel)
+                .margin(margin)
+                .into();
+        }
+        let failures: Vec<_> = self.jobs.unseen().iter().filter_map(Line::failure).collect();
+        let done: Vec<_> = self.jobs.unseen().iter().filter_map(Line::success).collect();
+        let bar = InfoBar::new().is_open(true).on_closed(send.message(Message::Dismiss)).margin(margin);
+        match (failures.as_slice(), done.as_slice()) {
+            ([], []) => Border::new().into(),
+            ([], [only]) => bar.severity(InfoBarSeverity::Success).title("完成").message(only).into(),
+            ([], [.., last]) => {
+                bar.severity(InfoBarSeverity::Success).title(format!("完成 {} 項", done.len())).message(last).into()
             }
-        });
-        if self.env.settings.source != before {
-            self.save_settings();
+            ([only], _) => bar.severity(InfoBarSeverity::Error).title("失敗").message(only).into(),
+            ([.., last], _) => {
+                let title = format!("失敗 {} 項，詳見作業紀錄", failures.len());
+                bar.severity(InfoBarSeverity::Error).title(title).message(last).into()
+            }
         }
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _: &mut Frame) {
-        self.accept_dropped_files(ui);
-        if self.poll() {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
-        Panel::left("navigation").exact_size(150.0).resizable(false).show(ui, |ui| self.navigation(ui));
-        Panel::bottom("activity").default_size(130.0).resizable(true).show(ui, |ui| self.activity(ui));
-        egui::CentralPanel::default().show(ui, |ui| match self.page {
-            Page::Home => self.home_page(ui),
-            Page::Library => self.library_page(ui),
-            Page::Tools => self.tools_page(ui),
-            Page::Games => self.games_page(ui),
-            Page::Settings => self.settings_page(ui),
-        });
-        self.confirmation(ui.ctx());
-    }
-
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.jobs.shut_down();
-    }
+fn latest(tool: Tool, context: &ComponentContext<App>) -> Load<Release> {
+    Load::start(context, move |release| Message::Latest(tool, release), move || tool.latest())
 }
 
-/// Left to itself, font fallback mixes Japanese and Simplified shapes into the text.
-fn prefer_traditional_chinese_glyphs(context: &Context) {
-    let families = [(FontFamily::Proportional, FontPriority::Highest), (FontFamily::Monospace, FontPriority::Lowest)];
-    if let Ok(jhenghei) = std::fs::read(r"C:\Windows\Fonts\msjh.ttc") {
-        let families = families.map(|(family, priority)| InsertFontFamily { family, priority });
-        context.add_font(FontInsert::new("Microsoft JhengHei", FontData::from_owned(jhenghei), families.into()));
-    }
+fn dropped(data: DroppedData) -> Message {
+    Message::AddTargets(match data {
+        DroppedData::StorageItems(items) => items.into_iter().map(|item| item.path.into()).collect(),
+        DroppedData::Text(_) | DroppedData::Unsupported => Vec::new(),
+    })
 }
 
-/// The one button on a page the user most likely wants.
-fn primary(ui: &mut Ui, enabled: bool, label: &str) -> Response {
-    let button = Button::new(RichText::new(label).color(Color32::BLACK)).fill(ACCENT);
-    ui.add_enabled(enabled, button)
-}
-
-fn cover(ui: &mut Ui, game: Option<&Game>, size: Vec2) {
-    if let Some(url) = game.and_then(|game| game.cover.as_deref()) {
-        ui.add(Image::from_uri(url).maintain_aspect_ratio(false).fit_to_exact_size(size).corner_radius(6));
-    } else {
-        let (area, _) = ui.allocate_exact_size(size, Sense::hover());
-        ui.painter().rect_filled(area, 6, ui.visuals().faint_bg_color);
-    }
-}
-
-/// Describes what is on disk, coloured by whether it needs attention.
-fn status_text(status: &Result<Status>) -> RichText {
-    match status {
-        Ok(Status::Absent) => RichText::new("未安裝").weak(),
-        Ok(Status::Foreign) => RichText::new("已存在（不是由 IceHub 安裝）"),
-        Ok(Status::Installed(version)) => RichText::new(format!("已安裝 {version}")).color(GREEN),
-        Ok(Status::Modified(files)) => RichText::new(format!("檔案已變更：{}", files.join("、"))).color(RED),
-        Err(error) => RichText::new(format!("{error:#}")).color(RED),
-    }
+/// The style of the one button on a page the user most likely wants.
+fn primary(label: &str) -> Button {
+    Button::new().style(ButtonStyle::Accent).content(label)
 }

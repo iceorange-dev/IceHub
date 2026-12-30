@@ -24,6 +24,7 @@ pub struct Settings {
     pub steam_dir: String,
     #[serde(rename = "default_source")]
     pub source: Source,
+    pub sidebar_collapsed: bool,
     /// Never written to `config.json`; see [`Vault`].
     #[serde(skip)]
     pub ryuu_key: String,
