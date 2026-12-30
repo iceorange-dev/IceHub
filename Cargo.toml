@@ -1,0 +1,87 @@
+[package]
+name = "icehub"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Windows desktop manager for OpenSteamTool, Steamless, and KRKRZ helpers"
+license = "GPL-3.0-only"
+repository = "https://github.com/iceorange-dev/IceHub"
+publish = false
+
+[[bin]]
+name = "IceHub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
+egui_extras = { version = "0.38", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rfd = { version = "0.18", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }
+windows-dpapi = "0.2"
+windows-registry = "0.101"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Lint policy. Most of this code is written by agents, so every convention that
+# matters is a build failure rather than a paragraph in a document. Thresholds
+# and module boundaries live in clippy.toml.
+[lints.rust]
+unsafe_code = "forbid"
+let_underscore_drop = "deny"
+non_ascii_idents = "deny"
+unused_qualifications = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Discriminated unions stay exhaustive: adding a variant must break every match.
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+
+# No panics: failures are values.
+expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
+# No silent failures.
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+unused_result_ok = "deny"
+
+# No sprawl: small functions, shallow nesting, no boolean soup.
+cognitive_complexity = "deny"
+excessive_nesting = "deny"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+too_many_arguments = "deny"
+too_many_lines = "deny"
+
+# No leftovers, and no way to switch a rule off without saying why.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+print_stderr = "deny"
+print_stdout = "deny"

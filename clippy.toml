@@ -1,0 +1,19 @@
+cognitive-complexity-threshold = 10
+excessive-nesting-threshold = 5
+too-many-lines-threshold = 60
+too-many-arguments-threshold = 4
+max-fn-params-bools = 1
+max-struct-bools = 1
+
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+
+# Module boundaries. The reason is the fix.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "a crash can leave a torn file; use files::write" },
+    { path = "ureq::get", reason = "skips the system proxy, TLS, and size limit; use net::get" },
+    { path = "ureq::agent", reason = "there is one agent; use net::get" },
+    { path = "std::env::set_current_dir", reason = "process-global state; pass paths explicitly" },
+]

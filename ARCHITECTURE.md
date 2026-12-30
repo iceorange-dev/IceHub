@@ -1,149 +1,49 @@
-# IceHub 架構
-
-本文件描述重構後的模組邊界與依賴規則。目標是讓每項功能可獨立測試、讓所有可寫入或可執行的操作有
-明確安全邊界，並避免 `app/ost_app.py`、`backend/ost_backend.py` 再次成為巨型實作檔。
-
-## Composition roots
-
-IceHub 有四層 composition root，各自只負責組裝與生命週期，不承載 domain 細節：
-
-1. `main.py`：最外層 process entry；安裝未捕捉例外 hooks，將退出狀態正規化。
-2. `app/bootstrap.py`：建立 `QApplication`、套用 theme、取得單一實例 lock，最後啟動視窗。
-3. `app/shell/main_window.py`：建立 `AppServices`、六個 pages 與 navigation，關閉時協作取消 workers。
-4. `backend/facade.py`：`OSTBackend` 的 application facade；組合 catalog、library sources、Lua library 與
-   tool updates，並管理 loop-local／注入的 HTTP client。
+# 架構
 
 ```text
-process entry
-  → Qt bootstrap
-    → MainWindow + AppServices
-      → pages / widgets / workers
-        → OSTBackend
-          → catalog | library | tool updates | installers
-            → runtime | security | storage | deployment | HTTP/platform
+ui ──push──▶ job::Jobs ──一次一個──▶ lua / tools / unpack / krkrz ──▶ deploy ──▶ files
+ └──────────── load::Load（唯讀的背景查詢）──▶ steam / tools ───────▶ net
 ```
 
-除了這些 composition roots，不應在 import 時建立 thread、發出網路請求、建立資料目錄或執行安裝。
+| 模組 | 責任 |
+| --- | --- |
+| `ui/` | 畫面與狀態。每頁一個檔案，不做 I/O 決策 |
+| `job` | `Job` 列舉所有會改變電腦的操作，並依序執行 |
+| `load` | 一個在背景計算的值：`Pending`、`Ready` 或 `Failed` |
+| `steam` | 商店搜尋、熱門遊戲、名稱與封面 |
+| `sources`、`lua` | 取得清單；解析、寫入與列出 Lua |
+| `tools`、`unpack`、`krkrz` | OpenSteamTool 與 Steamless 的安裝、執行 Steamless、KRKRZ 補丁 |
+| `deploy` | 把 DLL 放進別人的目錄，並保證能還原 |
+| `env` | 資料目錄、設定、Steam 位置 |
+| `files`、`net` | 唯一的寫檔方式、唯一的 HTTP client |
 
-## Runtime 與 UI services
+## 設計決定
 
-### `BackendRuntime`
+**一條佇列取代所有鎖。** 所有修改都是一個 `Job`，同時只有一個在跑，整個程式也只允許一個實例，因此底下的
+模組不需要任何鎖。批次操作就是推入多個 `Job`；「先脫殼再上補丁」就是依序推入兩個。
 
-`backend/runtime.py` 集中 backend 的環境相依項目：
+**丟棄即取消。** 重新搜尋會以新的 `Load` 取代舊的，舊結果隨 handle 一起消失，不需要世代編號。
 
-- `AppPaths` 與 resource、config、cache、temp、tools、state 等衍生路徑；
-- config、名稱、圖片、Sudama 與 Steamless manifest 的 `AtomicJsonStore`；
-- process 共用 logger 與名稱／圖片記憶體快取；
-- lazy credential store factory（Windows 預設使用 DPAPI，不靜默降級成明文）。
+**解析，而不是驗證。** 遠端 Lua 會被解析成只有三種指令的 `Line`，再由這些值重新產生檔案。原始文字從不落地，
+所以不必列舉有哪些危險語法。
 
-建構 runtime 只解析路徑與建立物件，不應寫入磁碟。需要寫入時由明確操作呼叫
-`ensure_writable_dirs()`。Production 使用 `DEFAULT_RUNTIME`；測試使用 `BackendRuntime.from_paths(...)`
-注入暫存根目錄、logger、credential factory，不 monkeypatch 真實 LocalAppData globals。
+**先寫紀錄，再改檔案。** `deploy` 在動任何目標之前，先存下每個檔案的原貌與 IceHub 部署過的所有版本。
+任何時間點中斷，留下的檔案都認得出來，重做一次即可完成，所以不需要 journal 或 rollback。兩者都不符的檔案
+代表被別人改過，一律不碰。
 
-### `AppServices`
+**雜湊是下載的信任邊界。** 來源 repo 是常數；下載內容必須符合 GitHub 公佈的 SHA-256。沒有公佈雜湊的舊檔案，
+只接受程式中釘選的那一個。
 
-`app/services/context.py` 是 UI dependency container，持有：
+## Lint
 
-- `runtime`：pages、圖片快取與 workers 共用的 `BackendRuntime`；
-- `backend_provider`：每次必須建立全新 `OSTBackend` 的 factory；重用仍存活 instance 會立即 fail fast，
-  避免把同一個 `httpx.AsyncClient` 帶到不同 worker event loops；
-- `WorkerRegistry`：強引用所有 QThread，直到真正 finished；
-- `OperationCoordinator`：以資源名稱避免 OST、Steamless、Lua 等衝突操作同時執行。
+規則的目的是讓慣例變成編譯失敗，而不是文件裡的一段話，這對由 agent 撰寫的程式碼特別重要。
+等級在 `Cargo.toml`，門檻與模組邊界在 `clippy.toml`。
 
-Page 透過 `app/services/tasks.py` 啟動 worker。取消是 cooperative；關閉視窗不得用 `terminate()` 強殺
-thread。圖片下載則由 process-wide `ImageLoader` 合併請求並在 GUI event loop 交付結果。
-
-## Domain boundaries
-
-| Domain | 模組 | 邊界 |
-| --- | --- | --- |
-| Steam catalog | `backend/catalog/steam_store.py` | 搜尋、推薦、app info、名稱與 header cache |
-| Library sources | `backend/library/sources/` | SteamCMD manifest、Sudama keys/cache、Ryuu Lua；所有遠端資料先驗證 |
-| Lua library | `backend/library/service.py` | 寫入、入庫流程、列舉、移除與 Lua ownership |
-| OST lifecycle | `backend/installers/ost.py` | 偵測、交易式安裝、legacy adoption、解除安裝 |
-| Steamless lifecycle | `backend/installers/steamless.py` | ownership、工具目錄切換、status、移除與 recovery journal |
-| Steamless runner | `backend/installers/steamless_runner.py` | 子行程、timeout／cancel、輸出 PE 與原檔替換 |
-| KRKRZ | `backend/installers/krkrz.py` | bundled DLL、legacy backup 選擇、部署與還原 |
-| Tool updates | `backend/tool_updates.py` | release fetch → verified download → installer 的 application workflow |
-
-UI page 只處理呈現、使用者輸入、signals 與 worker 啟動；不得自行解 ZIP、寫 ownership manifest 或呼叫
-`subprocess` domain 細節。可重用的 page 視覺元件放 `app/widgets/`，長時間循序工作放 `app/workers/`。
-
-## Infrastructure boundaries
-
-- `constants.py` 是 data-only leaf，不依賴 runtime 或 domain。
-- `storage.py` 提供原子 JSON、跨 thread／process lock、credential stores 與 `AppPaths`。
-- `security.py` 提供純驗證與安全 ZIP extraction；不做 UI、網路或產品流程。
-- `deployment.py` 提供 ownership manifest、原檔備份、atomic replace、journal recovery 與 directory swap。
-- `http.py`、`releases.py` 處理 HTTPS allowlist、回應上限、SHA-256、release 正規化與 asset selection。
-- `config.py`、`cache.py` 管理 runtime-scoped JSON；`resources.py` 只尋找唯讀 bundled resources。
-- `platform/` 封裝 Windows／Steam／PE 細節；`logging_setup.py` 負責正式 logger handlers。
-
-## Ownership 與安全資料流
-
-所有外部資料均視為不可信：
-
-```text
-remote / archive / existing target
-  → host、大小、digest、格式與路徑驗證
-  → 私有 staging
-  → ownership / 原檔快照 / journal prepared
-  → atomic publish
-  → hash 與 manifest 再驗證
-  → commit；失敗則 rollback 或下次啟動 recovery
-```
-
-核心規則：
-
-- 遠端 Lua 只允許明確的資料指令 grammar；下載成功不代表可執行。
-- GitHub 資產需要受允許 repo／host、宣告大小與 SHA-256；舊資產只接受程式碼中審閱過的 digest。
-- ZIP 在寫入前完整 preflight，拒絕 traversal、duplicate、link／reparse point 與解壓大小超限。
-- DLL／EXE 在部署或執行前驗證 PE 形狀，Steamless 執行前再驗證整棵 ownership tree。
-- 刪除權限來自 ownership manifest 與目前 hash，不來自「檔案存在」或可過期的 UI cache。
-- 第一次部署保存不可變的原檔；更新不能覆寫該備份。無法證明 ownership 時 fail closed。
-- 多檔操作使用 file lock、staging、atomic replace 與持久 journal；cleanup 失敗不得假裝 rollback 已完成。
-
-## Compatibility facades
-
-`backend/ost_backend.py` 與 `app/ost_app.py` 是歷史 import 路徑，只做靜態 re-export。它們存在是為了：
-
-- 保持桌面 UI、第三方整合與舊測試的 import／函式簽名；
-- 讓 Nuitka 靜態看見 production modules；
-- 允許漸進式遷移，而不一次破壞所有 caller。
-
-新業務邏輯不得加回 façade。新增公開能力時，先在正確 domain 實作與測試，再視相容需求加入明確 alias、
-`__all__` 與 `test_public_contract.py`。Domain module 不得反向 import 這兩個 façade。
-
-## Dependency direction
-
-允許的主要方向：
-
-```text
-main → app bootstrap/shell → pages/services/workers → backend application API
-                                                    → domain services
-                                                    → infrastructure/leaf modules
-```
-
-約束如下：
-
-- backend 不 import `app` 或 Qt；基礎 storage/security/deployment 不依賴產品 UI。
-- installer、catalog、library 等 domain 可依賴 runtime 與 infrastructure，不依賴 `backend.ost_backend`。
-- pages 可呼叫 backend 支援的 application API，但不越過 domain 直接操作 manifest／store internals。
-- 需要環境或外部服務的邊界用 constructor／callable 注入；測試 patch implementation module，而非期待 façade
-  global patch 穿透到另一個 module。
-- 跨 domain workflow 放 application service（例如 `ToolUpdateService` 或 `OSTBackend`），不要讓兩個 domain
-  互相循環 import。
-
-## 測試分層與變更清單
-
-測試由內向外分為：純 validator/helper、storage/deployment adversarial、domain integration、Qt offscreen、
-compatibility contract、真實 Windows release smoke。一般 pytest 不得碰使用者 Steam、LocalAppData 或真實網路。
-
-新增功能時：
-
-1. 先選定 domain 與資料 ownership，避免只按檔名隨意放置。
-2. 將路徑、HTTP、時間、logger、backend provider 等外部邊界設為可注入。
-3. 為不可信輸入、部分失敗、取消／重啟與 legacy state 定義 fail-closed 行為。
-4. 先加 focused tests，再跑 `python -m ruff check .` 與 `python -m pytest`。
-5. 若改公開 import／簽名，更新 compatibility façade 與 public-contract tests。
-6. 發佈前另跑真實 Windows UI、Steam 測試目錄與 Nuitka binary smoke test。
+| 目的 | 規則 |
+| --- | --- |
+| 新增 variant 時，每個 `match` 都必須處理 | `wildcard_enum_match_arm` |
+| 失敗是值，不是 panic | `unwrap_used`、`expect_used`、`panic`、`indexing_slicing`、`string_slice` |
+| 不吞掉錯誤 | `let_underscore_must_use`、`unused_result_ok`、`map_err_ignore` |
+| 函式短、巢狀淺、不用一堆布林值 | `too_many_lines`、`cognitive_complexity`、`excessive_nesting`、`*_excessive_bools` |
+| 模組邊界 | `disallowed_methods`，訊息會直接說明該改用什麼 |
+| 不能默默關掉規則 | `allow_attributes`、`allow_attributes_without_reason` |
