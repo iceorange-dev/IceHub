@@ -1,4 +1,4 @@
-//! `OpenSteamTool` and Steamless: finding, downloading, installing, and removing them.
+//! The programs `IceHub` builds on: finding, downloading, installing, and removing them.
 
 use std::{
     ffi::OsStr,
@@ -13,6 +13,7 @@ use sysinfo::{ProcessesToUpdate, System};
 use zip::ZipArchive;
 
 use crate::{
+    cloud,
     deploy::{Deployment, Product, Status},
     env::Env,
     files::{self, Digest},
@@ -30,7 +31,10 @@ const STEAMLESS_RECORD: &str = ".icehub-ownership.json";
 pub enum Tool {
     Ost,
     Steamless,
+    Cloud,
 }
+
+type Archive = ZipArchive<Cursor<Vec<u8>>>;
 
 #[derive(Clone, Deserialize)]
 pub struct Release {
@@ -52,12 +56,13 @@ struct SteamlessRecord {
 }
 
 impl Tool {
-    pub const ALL: [Self; 2] = [Self::Ost, Self::Steamless];
+    pub const ALL: [Self; 3] = [Self::Ost, Self::Cloud, Self::Steamless];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Ost => "OpenSteamTool",
             Self::Steamless => "Steamless",
+            Self::Cloud => "雲端存檔",
         }
     }
 
@@ -66,6 +71,18 @@ impl Tool {
             // A maintained fork: upstream 1.4.8 stops current Steam clients from starting.
             Self::Ost => "iceorange-dev/OpenSteamTool",
             Self::Steamless => "atom0s/Steamless",
+            // A maintained fork: the original repository was deleted.
+            Self::Cloud => "huanyuejue/CloudRedirect",
+        }
+    }
+
+    /// Whether a release asset of this name is the one to install.
+    fn wants(self, asset: &str) -> bool {
+        match self {
+            Self::Ost | Self::Steamless => {
+                !asset.contains("Debug") && Path::new(asset).extension() == Some(OsStr::new("zip"))
+            }
+            Self::Cloud => Product::Cloud.files().contains(&asset),
         }
     }
 
@@ -76,7 +93,8 @@ impl Tool {
 
     pub fn status(self, env: &Env) -> Result<Status> {
         match self {
-            Self::Ost => ost(env)?.status(),
+            Self::Ost => in_steam(env, Product::Ost)?.status(),
+            Self::Cloud => in_steam(env, Product::Cloud)?.status(),
             Self::Steamless => {
                 let record = files::read(&steamless_dir(env).join(STEAMLESS_RECORD))?;
                 record.map_or(Ok(Status::Absent), |json| {
@@ -89,10 +107,11 @@ impl Tool {
 
     pub fn install(self, env: &Env) -> Result<String> {
         let release = self.latest()?;
-        let archive = release.download()?;
+        let bytes = release.download(self)?;
         match self {
-            Self::Ost => install_ost(env, &release.tag, archive)?,
-            Self::Steamless => install_steamless(env, &release.tag, archive)?,
+            Self::Ost => install_ost(env, &release.tag, ZipArchive::new(Cursor::new(bytes))?)?,
+            Self::Steamless => install_steamless(env, &release.tag, ZipArchive::new(Cursor::new(bytes))?)?,
+            Self::Cloud => install_cloud(env, &release.tag, &bytes)?,
         }
         Ok(format!("已安裝 {}", release.tag))
     }
@@ -101,7 +120,12 @@ impl Tool {
         match self {
             Self::Ost => {
                 ensure_steam_closed()?;
-                ost(env)?.uninstall()?;
+                in_steam(env, Product::Ost)?.uninstall()?;
+            }
+            Self::Cloud => {
+                ensure_steam_closed()?;
+                in_steam(env, Product::Cloud)?.uninstall()?;
+                cloud::disable(&env.steam()?)?;
             }
             Self::Steamless => fs::remove_dir_all(steamless_dir(env))?,
         }
@@ -110,18 +134,16 @@ impl Tool {
 }
 
 impl Release {
-    fn asset(&self) -> Result<&Asset> {
-        let wanted = |asset: &&Asset| {
-            !asset.name.contains("Debug") && Path::new(&asset.name).extension() == Some(OsStr::new("zip"))
-        };
-        self.assets.iter().find(wanted).with_context(|| format!("release {} 沒有 zip", self.tag))
+    fn asset(&self, tool: Tool) -> Result<&Asset> {
+        let asset = self.assets.iter().find(|asset| tool.wants(&asset.name));
+        asset.with_context(|| format!("release {} 沒有需要的檔案", self.tag))
     }
 
-    fn download(&self) -> Result<ZipArchive<Cursor<Vec<u8>>>> {
-        let asset = self.asset()?;
+    fn download(&self, tool: Tool) -> Result<Vec<u8>> {
+        let asset = self.asset(tool)?;
         let bytes = net::bytes(net::get(&asset.browser_download_url)).context("下載失敗")?;
         asset.verify(&bytes)?;
-        Ok(ZipArchive::new(Cursor::new(bytes))?)
+        Ok(bytes)
     }
 }
 
@@ -133,21 +155,29 @@ impl Asset {
     }
 }
 
-fn ost(env: &Env) -> Result<Deployment> {
-    Ok(Deployment::new(&env.data, Product::Ost, &env.steam()?))
+fn in_steam(env: &Env, product: Product) -> Result<Deployment> {
+    Ok(Deployment::new(&env.data, product, &env.steam()?))
 }
 
-fn install_ost(env: &Env, tag: &str, mut archive: ZipArchive<Cursor<Vec<u8>>>) -> Result<()> {
+fn install_cloud(env: &Env, tag: &str, dll: &[u8]) -> Result<()> {
+    ensure_steam_closed()?;
+    ensure!(Tool::Ost.status(env)? != Status::Absent, "請先安裝 OpenSteamTool，雲端存檔由它載入");
+    let payload: Vec<_> = Product::Cloud.files().iter().map(|name| (*name, dll.to_vec())).collect();
+    in_steam(env, Product::Cloud)?.install(tag, &payload)?;
+    cloud::enable(&env.steam()?)
+}
+
+fn install_ost(env: &Env, tag: &str, mut archive: Archive) -> Result<()> {
     ensure_steam_closed()?;
     let mut payload = Vec::new();
     for &name in Product::Ost.files() {
         payload.push((name, extract(&mut archive, name)?));
     }
-    ost(env)?.install(tag, &payload)
+    in_steam(env, Product::Ost)?.install(tag, &payload)
 }
 
 /// Reads one file from an archive, wherever it is inside.
-fn extract(archive: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Result<Vec<u8>> {
+fn extract(archive: &mut Archive, name: &str) -> Result<Vec<u8>> {
     let index = (0..archive.len())
         .find(|&index| {
             let path = archive.by_index(index).ok().and_then(|file| file.enclosed_name());
@@ -169,7 +199,7 @@ pub fn steamless_cli(env: &Env) -> Result<PathBuf> {
     Ok(cli)
 }
 
-fn install_steamless(env: &Env, tag: &str, mut archive: ZipArchive<Cursor<Vec<u8>>>) -> Result<()> {
+fn install_steamless(env: &Env, tag: &str, mut archive: Archive) -> Result<()> {
     let target = steamless_dir(env);
     let tools = env.data.join("tools");
     fs::create_dir_all(&tools)?;
@@ -205,7 +235,7 @@ mod tests {
         Asset { name: name.into(), browser_download_url: String::new(), digest: digest.map(Into::into) }
     }
 
-    fn archive(files: &[&str]) -> ZipArchive<Cursor<Vec<u8>>> {
+    fn archive(files: &[&str]) -> Archive {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for name in files {
             writer.start_file(*name, SimpleFileOptions::default()).unwrap();
@@ -219,10 +249,14 @@ mod tests {
     }
 
     #[test]
-    fn the_release_build_is_chosen_over_the_debug_build() {
-        let assets = ["Tool-1.4.8-Debug.zip", "notes.txt", "Tool-1.4.8-Release.zip"].map(|name| asset(name, None));
-        let release = Release { tag: "1.4.8".into(), assets: assets.into() };
-        assert_eq!(release.asset().unwrap().name, "Tool-1.4.8-Release.zip");
+    fn each_tool_finds_its_own_asset() {
+        let release =
+            |names: &[&str]| Release { tag: "v1".into(), assets: names.iter().map(|name| asset(name, None)).collect() };
+        let zips = release(&["Tool-1.4.8-Debug.zip", "notes.txt", "Tool-1.4.8-Release.zip"]);
+        assert_eq!(zips.asset(Tool::Ost).unwrap().name, "Tool-1.4.8-Release.zip");
+        assert!(zips.asset(Tool::Cloud).is_err());
+        let dll = release(&["cloud_redirect.dll.sha256", "cloud_redirect.dll"]);
+        assert_eq!(dll.asset(Tool::Cloud).unwrap().name, "cloud_redirect.dll");
     }
 
     #[test]

@@ -53,6 +53,8 @@ IceHub can download releases from these configured upstream repositories:
 - OpenSteamTool: <https://github.com/iceorange-dev/OpenSteamTool>, a fork of
   <https://github.com/OpenSteam001/OpenSteamTool>
 - Steamless: <https://github.com/atom0s/Steamless>
+- CloudRedirect: <https://github.com/huanyuejue/CloudRedirect>, a maintained
+  continuation of the deleted `Selectively11/CloudRedirect`
 
 Their exact release versions and files vary at runtime. Their licences,
 signatures/checksums, notices, and redistribution terms have **not** been

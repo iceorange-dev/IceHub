@@ -66,7 +66,7 @@ impl App {
     fn steam_summary(&self, send: &Sender) -> Border {
         let refresh =
             Button::new().style(ButtonStyle::Subtle).content("重新檢測").on_click(send.message(Message::Refresh));
-        let [ost, _] = &self.tools;
+        let [ost, ..] = &self.tools;
         match self.env.steam() {
             Ok(steam) => {
                 let status =

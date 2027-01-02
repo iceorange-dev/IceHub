@@ -4,6 +4,7 @@
 //! other module is plain functions over [`env::Env`]. See `ARCHITECTURE.md`.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cloud;
 mod covers;
 mod crc;
 mod deploy;

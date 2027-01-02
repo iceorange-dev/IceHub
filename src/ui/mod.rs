@@ -131,7 +131,7 @@ pub struct App {
     catalog: Load<Vec<Game>>,
     library: Result<Vec<Entry>>,
     names: Load<HashMap<AppId, Game>>,
-    tools: [ToolState; 2],
+    tools: [ToolState; Tool::ALL.len()],
     targets: Vec<Target>,
     flags: [bool; FLAGS.len()],
     output: Output,

@@ -1,4 +1,6 @@
-//! Installing and removing `OpenSteamTool` and Steamless.
+//! Installing and removing the programs `IceHub` builds on.
+
+use std::iter;
 
 use windows_reactor::{Button, ButtonStyle, StackPanel, View};
 
@@ -7,8 +9,9 @@ use crate::{deploy::Status, job::Job, load::Load, tools::Tool};
 
 impl App {
     pub(super) fn tools_page(&self, send: &Sender) -> View {
-        let [ost, steamless] = self.tools.each_ref().map(|state| self.tool_card(state, send));
-        StackPanel::new().spacing(8.0).children((parts::heading("工具").margin(parts::BELOW), ost, steamless)).into()
+        let heading = parts::heading("工具").margin(parts::BELOW);
+        let cards = self.tools.iter().map(|state| self.tool_card(state, send));
+        StackPanel::new().spacing(8.0).children(iter::once(heading.into()).chain(cards).collect::<Vec<_>>()).into()
     }
 
     fn tool_card(&self, state: &ToolState, send: &Sender) -> View {
@@ -16,9 +19,16 @@ impl App {
         let [install, remove] = [Job::InstallTool(tool), Job::RemoveTool(tool)];
         let idle = !self.jobs.contains(&install) && !self.jobs.contains(&remove);
         let removable = matches!(state.status, Ok(Status::Installed(_) | Status::Modified(_)));
-        let (glyph, consequence) = match tool {
-            Tool::Ost => ("\u{E7FC}", "移除並還原安裝前的 DLL（已入庫的遊戲會保留）"),
-            Tool::Steamless => ("\u{E74C}", "移除 Steamless"),
+        let (glyph, purpose, consequence) = match tool {
+            Tool::Ost => {
+                ("\u{E7FC}", "讓入庫的遊戲出現在收藏庫，並能下載與啟動", "移除並還原安裝前的 DLL（已入庫的遊戲會保留）")
+            }
+            Tool::Cloud => (
+                "\u{E753}",
+                "把入庫遊戲的存檔存到你的 Steam 帳號，與截圖共用 20 GB 空間",
+                "停用雲端存檔（本機與雲端已有的存檔都會保留）",
+            ),
+            Tool::Steamless => ("\u{E74C}", "替無法直接啟動的遊戲移除 SteamStub 保護", "移除 Steamless"),
         };
         let latest = match &state.latest {
             Load::Pending(_) => parts::caption("正在檢查最新版本…"),
@@ -40,7 +50,7 @@ impl App {
             ),
             primary("安裝 / 更新").is_enabled(idle).on_click(send.message(Message::Push(vec![install]))).into(),
         ]);
-        let detail = StackPanel::new().children((parts::status(&state.status), latest));
+        let detail = StackPanel::new().children((parts::caption(purpose), parts::status(&state.status), latest));
         parts::row(parts::glyph(glyph), tool.name(), detail, controls).into()
     }
 }

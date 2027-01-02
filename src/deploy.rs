@@ -20,6 +20,7 @@ use crate::files::{self, Digest};
 #[derive(Clone, Copy)]
 pub enum Product {
     Ost,
+    Cloud,
     Krkrz,
 }
 
@@ -27,6 +28,7 @@ impl Product {
     const fn id(self) -> &'static str {
         match self {
             Self::Ost => "ost",
+            Self::Cloud => "cloud",
             Self::Krkrz => "krkrz",
         }
     }
@@ -34,6 +36,7 @@ impl Product {
     pub const fn files(self) -> &'static [&'static str] {
         match self {
             Self::Ost => &["OpenSteamTool.dll", "dwmapi.dll", "xinput1_4.dll"],
+            Self::Cloud => &["cloud_redirect.dll"],
             Self::Krkrz => &["Version.dll"],
         }
     }
