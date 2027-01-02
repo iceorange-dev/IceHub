@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod covers;
+mod crc;
 mod deploy;
 mod env;
 mod files;

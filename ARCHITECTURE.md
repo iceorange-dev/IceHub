@@ -13,7 +13,7 @@ ui ──push──▶ job::Jobs ──一次一個──▶ lua / tools / unpac
 | `load` | 一個在背景計算的值：`Pending`、`Ready` 或 `Failed` |
 | `steam`、`covers` | 商店搜尋、熱門遊戲與名稱；封面的磁碟快取 |
 | `sources`、`lua` | 取得清單；解析、寫入與列出 Lua |
-| `tools`、`unpack`、`krkrz` | OpenSteamTool 與 Steamless 的安裝、執行 Steamless、KRKRZ 補丁 |
+| `tools`、`unpack`、`crc`、`krkrz` | OpenSteamTool 與 Steamless 的安裝；執行 Steamless 並讓輸出保有原檔的 CRC-32；KRKRZ 補丁 |
 | `deploy` | 把 DLL 放進別人的目錄，並保證能還原 |
 | `env` | 資料目錄、設定、Steam 位置 |
 | `files`、`net` | 唯一的寫檔方式、唯一的 HTTP client |

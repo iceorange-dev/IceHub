@@ -13,10 +13,12 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::{env::Env, job::Reporter, tools};
+use crate::{crc, env::Env, files, job::Reporter, tools};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMEOUT: Duration = Duration::from_mins(10);
+/// Where the DOS header keeps eight reserved bytes, the start of `e_res2`, that nothing reads.
+const SPARE: usize = 0x28;
 
 /// A Steamless command line switch, whether it starts enabled, and what it does.
 pub struct Flag(pub &'static str, pub bool, pub &'static str);
@@ -67,10 +69,40 @@ pub fn unpack(env: &Env, Request { exe, flags, output }: &Request, reporter: &Re
     command.args(flags).arg(exe);
     run(command, reporter)?;
     ensure!(unpacked.is_file(), "沒有產生輸出，可能沒有 SteamStub");
+    keep_crc(exe, &unpacked)?;
+    reporter.log("已讓輸出的 CRC-32 與原檔相同".to_owned());
     match output {
         Output::KeepBeside => Ok(format!("已輸出 {}", unpacked.display())),
         Output::ReplaceOriginal => replace(exe, &unpacked),
     }
+}
+
+/// Gives `unpacked` the CRC-32 of `original`.
+///
+/// Games on the Artemis engine compare their executable's CRC-32 with a stored value and quit
+/// without a word when it differs.
+fn keep_crc(original: &Path, unpacked: &Path) -> Result<()> {
+    let target = crc::of(&fs::read(original)?);
+    let mut image = fs::read(unpacked)?;
+    force_crc(&mut image, target).context("Steamless 的輸出不是執行檔")?;
+    files::write(unpacked, &image)
+}
+
+/// Rewrites the spare bytes so that `image` hashes to `target` while its PE checksum, whether
+/// Steamless recalculated it or not, stays what it was.
+fn force_crc(image: &mut [u8], target: u32) -> Option<()> {
+    image.starts_with(b"MZ").then_some(())?;
+    let kept = weight(*image.get(SPARE..)?.first_chunk()?);
+    let fill = crc::fills(image, SPARE, target)?.find(|fill| weight(*fill) == kept)?;
+    *image.get_mut(SPARE..)?.first_chunk_mut()? = fill;
+    Some(())
+}
+
+/// What eight bytes at an even offset add to a PE checksum: their 16-bit words, summed with the
+/// carry wrapped around.
+fn weight(bytes: [u8; 8]) -> u64 {
+    let words = u64::from_le_bytes(bytes);
+    (0..4).map(|word| words >> (16 * word) & 0xFFFF).sum::<u64>() % 0xFFFF
 }
 
 /// Swaps in the unpacked executable; the rename either fully happens or not at all.
@@ -138,7 +170,51 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::{files, job::Event};
+    use crate::job::Event;
+
+    /// A DOS header followed by `body`.
+    fn image(body: &[u8]) -> Vec<u8> {
+        let mut image = b"MZ".to_vec();
+        image.resize(0x40, 0);
+        image.extend_from_slice(body);
+        image
+    }
+
+    /// The PE checksum as Windows computes it, with the header's own field taken as absent.
+    fn pe_checksum(image: &[u8]) -> u64 {
+        let words = image.chunks(2).map(|word| u64::from(word[0]) | u64::from(*word.get(1).unwrap_or(&0)) << 8);
+        let sum = words.fold(0, |sum, word| (sum + word) % 0xFFFF);
+        sum + u64::try_from(image.len()).unwrap()
+    }
+
+    #[test]
+    fn the_unpacked_file_takes_the_crc_of_the_original() {
+        let directory = tempfile::tempdir().unwrap();
+        let [original, unpacked] = ["game.exe", "game.exe.unpacked.exe"].map(|name| directory.path().join(name));
+        files::write(&original, b"packed by SteamStub").unwrap();
+        for body in [&b"unpacked code"[..], &[0xFF; 999], b""] {
+            let before = image(body);
+            files::write(&unpacked, &before).unwrap();
+            keep_crc(&original, &unpacked).unwrap();
+            let after = fs::read(&unpacked).unwrap();
+            assert_eq!(crc::of(&after), crc::of(b"packed by SteamStub"));
+            assert_eq!(pe_checksum(&after), pe_checksum(&before));
+            assert_ne!(after, before);
+            assert_eq!((&after[..SPARE], &after[SPARE + 8..]), (&before[..SPARE], &before[SPARE + 8..]));
+        }
+    }
+
+    #[test]
+    fn output_that_is_not_an_executable_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let [original, unpacked] = ["game.exe", "game.exe.unpacked.exe"].map(|name| directory.path().join(name));
+        files::write(&original, b"packed").unwrap();
+        for content in [&b""[..], &[0; 0x40], &image(b"")[..SPARE + 7]] {
+            files::write(&unpacked, content).unwrap();
+            assert!(keep_crc(&original, &unpacked).is_err());
+            assert_eq!(fs::read(&unpacked).unwrap(), content);
+        }
+    }
 
     #[test]
     fn replacing_never_reuses_a_backup_name() {
